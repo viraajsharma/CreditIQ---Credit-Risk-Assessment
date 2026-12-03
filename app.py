@@ -1,819 +1,752 @@
-import streamlit as st
+from pathlib import Path
+
 import joblib
-import pandas as pd
 import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
 import shap
+import streamlit as st
+from sklearn.metrics import (
+    average_precision_score,
+    accuracy_score,
+    confusion_matrix,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+    roc_curve,
+)
+from sklearn.model_selection import train_test_split
 
-# =====================================================
-# 1. MODEL LOADING  (UNCHANGED PATTERN, wrapped for status)
-# =====================================================
-MODEL_LOADED = False
-MODEL_ERROR = None
-try:
-    artifact = joblib.load("Models/creditiq_model.pkl")
-    model = artifact["model"]
-    classifier = model.named_steps["classifier"]
-    features = artifact["features"]
-    threshold = artifact["threshold"]
-    MODEL_LOADED = True
-except Exception as e:  # noqa: BLE001
-    MODEL_ERROR = str(e)
 
-# =====================================================
-# 2. PAGE CONFIG  (must be first Streamlit call)
-# =====================================================
+ROOT = Path(__file__).resolve().parent
+TRAINING_PATH = ROOT / "Data" / "cs-training.csv"
+MODEL_PATH = ROOT / "Models" / "creditiq_model.pkl"
+TARGET = "SeriousDlqin2yrs"
+DELINQUENCY_FEATURES = [
+    "NumberOfTime30-59DaysPastDueNotWorse",
+    "NumberOfTime60-89DaysPastDueNotWorse",
+    "NumberOfTimes90DaysLate",
+]
+ENGINEERED_FEATURES = {
+    "TotalDelinquencyCount",
+    "DelinquencyCodeAnomaly",
+    "HasPreviousDelinquency",
+}
+
+
 st.set_page_config(
-    page_title="CreditIQ | Intelligent Credit Risk Platform",
-    page_icon="◆",
+    page_title="CreditIQ | Credit risk analytics",
+    page_icon=":material/monitoring:",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
-# =====================================================
-# 3. NAV STATE + CALLBACK  (set BEFORE radio is created)
-# =====================================================
-if "nav" not in st.session_state:
-    st.session_state["nav"] = "Dashboard"
+
+@st.cache_resource
+def load_model_artifact() -> dict:
+    if not MODEL_PATH.is_file():
+        raise FileNotFoundError(f"Saved model not found: {MODEL_PATH}")
+    loaded = joblib.load(MODEL_PATH)
+    required_keys = {"model", "features", "threshold"}
+    missing_keys = required_keys.difference(loaded)
+    if missing_keys:
+        raise ValueError(
+            "The saved model artifact is missing required keys: "
+            + ", ".join(sorted(missing_keys))
+        )
+    return loaded
 
 
-def goto(page_name: str) -> None:
-    st.session_state["nav"] = page_name
+artifact = load_model_artifact()
+model = artifact["model"]
+FEATURES = list(artifact["features"])
+threshold = float(artifact["threshold"])
+classifier = model.named_steps["classifier"]
+imputer = model.named_steps["imputer"]
+RAW_FEATURES = [name for name in FEATURES if name not in ENGINEERED_FEATURES]
 
 
-# =====================================================
-# 4. GLOBAL STYLES
-# =====================================================
-st.markdown(
-    """
-    <style>
-    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+@st.cache_data
+def load_training_data() -> pd.DataFrame:
+    return pd.read_csv(TRAINING_PATH)
 
-    :root {
-        --sidebar:#101828;
-        --sidebar-2:#1D2939;
-        --bg:#F5F7FA;
-        --card:#FFFFFF;
-        --primary:#2563EB;
-        --primary-hover:#1D4ED8;
-        --text:#101828;
-        --text-2:#667085;
-        --border:#EAECF0;
-        --green:#16A34A;
-        --amber:#D97706;
-        --red:#DC2626;
-        --green-soft:#ECFDF3;
-        --amber-soft:#FFFBEB;
-        --red-soft:#FEF2F2;
-        --blue-soft:#EFF4FF;
-    }
 
-    html, body, [class*="css"], .stApp {
-        font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
-        background:var(--bg);
-        color:var(--text);
-    }
-    .block-container {
-        padding-top:2.2rem !important;
-        padding-bottom:3rem !important;
-        max-width:1240px;
-    }
+def engineer_features(raw_features: pd.DataFrame) -> pd.DataFrame:
+    engineered = raw_features.copy()
+    original_delinquency = engineered[DELINQUENCY_FEATURES].copy()
+    engineered["DelinquencyCodeAnomaly"] = (
+        original_delinquency.isin([96, 98]).any(axis=1).astype(int)
+    )
+    engineered = engineered.replace([np.inf, -np.inf], np.nan)
+    engineered = engineered.astype(
+        {column: "float64" for column in DELINQUENCY_FEATURES}
+    )
+    engineered.loc[:, DELINQUENCY_FEATURES] = engineered[
+        DELINQUENCY_FEATURES
+    ].replace([96, 98], np.nan)
+    engineered["TotalDelinquencyCount"] = engineered[
+        DELINQUENCY_FEATURES
+    ].sum(axis=1, min_count=1)
+    total_delinquency = engineered["TotalDelinquencyCount"]
+    engineered["HasPreviousDelinquency"] = np.where(
+        total_delinquency.isna(),
+        np.nan,
+        (total_delinquency > 0).astype(int),
+    )
+    return engineered.reindex(columns=FEATURES)
 
-    /* ================= SIDEBAR ================= */
-    section[data-testid="stSidebar"] {
-        background:var(--sidebar);
-        border-right:1px solid #1A2433;
-        min-width:260px !important;
-        max-width:260px !important;
-    }
-    section[data-testid="stSidebar"] > div { padding-top:1rem; }
-    section[data-testid="stSidebar"] * { color:#D0D5DD; }
 
-    /* Nav radio → styled list */
-    section[data-testid="stSidebar"] div[role="radiogroup"] {
-        gap:2px !important;
-    }
-    section[data-testid="stSidebar"] div[role="radiogroup"] > label {
-        display:flex; align-items:center;
-        padding:10px 14px 10px 34px;
-        border-radius:8px;
-        cursor:pointer;
-        position:relative;
-        transition:background .15s ease, color .15s ease;
-        margin:0 8px 2px 8px;
-        font-size:13.5px;
-        font-weight:500;
-        color:#98A2B3 !important;
-    }
-    section[data-testid="stSidebar"] div[role="radiogroup"] > label:hover {
-        background:var(--sidebar-2);
-        color:#F9FAFB !important;
-    }
-    section[data-testid="stSidebar"] div[role="radiogroup"] > label:has(input:checked) {
-        background:var(--sidebar-2);
-        color:#FFFFFF !important;
-    }
-    section[data-testid="stSidebar"] div[role="radiogroup"] > label:has(input:checked)::before {
-        content:"";
-        position:absolute;
-        left:14px; top:50%;
-        transform:translateY(-50%);
-        width:3px; height:16px;
-        background:var(--primary);
-        border-radius:2px;
-    }
-    /* hide radio circles */
-    section[data-testid="stSidebar"] div[role="radiogroup"] > label > div:first-child {
-        display:none !important;
-    }
-    section[data-testid="stSidebar"] div[role="radiogroup"] > label p {
-        color:inherit !important;
-        font-size:13.5px !important;
-        font-weight:500 !important;
-        margin:0 !important;
+def borrower_features(values: dict) -> pd.DataFrame:
+    raw_features = pd.DataFrame([values]).reindex(columns=RAW_FEATURES)
+    return engineer_features(raw_features)
+
+
+@st.cache_data(show_spinner="Evaluating the saved model on its holdout split…")
+def evaluate_saved_model() -> dict:
+    training = load_training_data()
+    raw_features = training[RAW_FEATURES]
+    target = training[TARGET]
+    _, validation_raw, _, validation_target = train_test_split(
+        raw_features,
+        target,
+        test_size=0.20,
+        random_state=42,
+        stratify=target,
+    )
+    validation_features = engineer_features(validation_raw)
+    scores = model.predict_proba(validation_features)[:, 1]
+    predictions = (scores >= threshold).astype(int)
+    false_positive_rate, true_positive_rate, _ = roc_curve(
+        validation_target, scores
+    )
+    return {
+        "records": int(len(validation_target)),
+        "accuracy": float(accuracy_score(validation_target, predictions)),
+        "precision": float(
+            precision_score(validation_target, predictions, zero_division=0)
+        ),
+        "recall": float(
+            recall_score(validation_target, predictions, zero_division=0)
+        ),
+        "f1": float(f1_score(validation_target, predictions, zero_division=0)),
+        "roc_auc": float(roc_auc_score(validation_target, scores)),
+        "average_precision": float(
+            average_precision_score(validation_target, scores)
+        ),
+        "confusion_matrix": confusion_matrix(
+            validation_target, predictions, labels=[0, 1]
+        ),
+        "false_positive_rate": false_positive_rate,
+        "true_positive_rate": true_positive_rate,
     }
 
-    .iq-side-brand {
-        display:flex; align-items:center; gap:11px;
-        padding:6px 18px 22px 18px;
-        border-bottom:1px solid #1A2433;
-        margin-bottom:14px;
-    }
-    .iq-side-mark {
-        width:34px; height:34px; border-radius:9px;
-        background:var(--primary);
-        display:flex; align-items:center; justify-content:center;
-        color:#FFFFFF; font-weight:700; font-size:16px;
-        letter-spacing:-.02em;
-    }
-    .iq-side-name { font-size:15px; font-weight:700; color:#FFFFFF; letter-spacing:-.01em; }
-    .iq-side-tag  { font-size:10.5px; color:#98A2B3; margin-top:1px; }
 
-    .iq-side-status {
-        margin:22px 18px 0 18px;
-        padding:11px 13px;
-        background:var(--sidebar-2);
-        border-radius:9px;
-        border:1px solid #1A2433;
-        display:flex; align-items:center; gap:9px;
-        font-size:12px; color:#D0D5DD;
-    }
-    .iq-status-dot {
-        width:8px; height:8px; border-radius:50%;
-        background:var(--green);
-        box-shadow:0 0 0 3px rgba(22,163,74,.18);
-        flex-shrink:0;
-    }
-    .iq-status-dot.err { background:var(--red); box-shadow:0 0 0 3px rgba(220,38,38,.18); }
+@st.cache_resource
+def load_shap_explainer():
+    return shap.TreeExplainer(classifier)
 
-    .iq-side-footer {
-        margin:14px 18px 0 18px;
-        padding-top:14px;
-        border-top:1px solid #1A2433;
-        font-size:10.5px;
-        color:#667085;
-        line-height:1.5;
-    }
 
-    /* ================= CARDS ================= */
-    div[data-testid="stVerticalBlockBorderWrapper"] {
-        background:var(--card);
-        border:1px solid var(--border) !important;
-        border-radius:14px !important;
-        box-shadow:0 1px 2px rgba(16,24,40,.04);
-    }
+def shap_attributions(features: pd.DataFrame) -> np.ndarray:
+    transformed = imputer.transform(features[FEATURES])
+    values = load_shap_explainer().shap_values(transformed)
+    if isinstance(values, list):
+        values = values[-1]
+    values = np.asarray(values)
+    if values.ndim == 3:
+        values = values[:, :, -1]
+    return values[0]
 
-    /* ================= TYPOGRAPHY ================= */
-    h1,h2,h3,h4 { color:var(--text); letter-spacing:-.01em; }
-    h1 { font-size:28px !important; font-weight:600 !important; margin:0 !important; }
-    h2 { font-size:19px !important; font-weight:600 !important; }
-    h3 { font-size:15.5px !important; font-weight:600 !important; }
-    p, .stCaption, [data-testid="stCaptionContainer"] { color:var(--text-2); }
 
-    /* ================= INPUTS ================= */
-    .stNumberInput input,
-    .stTextInput input,
-    .stNumberInput div[data-baseweb="input"],
-    .stTextInput div[data-baseweb="input"] {
-        background:#FFFFFF !important;
-        color:#101828 !important;
-        border-radius:9px !important;
-        border:1px solid var(--border) !important;
-        font-size:13.5px !important;
-    }
-    .stNumberInput input::placeholder,
-    .stTextInput input::placeholder { color:#98A2B3 !important; }
-    .stNumberInput input:focus,
-    .stTextInput input:focus {
-        border-color:var(--primary) !important;
-        box-shadow:0 0 0 3px rgba(37,99,235,.15) !important;
-        outline:none !important;
-    }
-    .stNumberInput button {
-        background:#F9FAFB !important;
-        color:#344054 !important;
-        border:1px solid var(--border) !important;
-    }
-    .stNumberInput button:hover { background:var(--blue-soft) !important; color:var(--primary) !important; }
-    .stNumberInput label, .stTextInput label, .stCheckbox label,
-    label[data-testid="stWidgetLabel"] {
-        color:#344054 !important;
-        font-size:12.5px !important;
-        font-weight:500 !important;
-    }
+@st.cache_data(show_spinner="Calculating SHAP summaries…")
+def global_shap_importance() -> pd.Series:
+    training = load_training_data()
+    raw_features = training[RAW_FEATURES]
+    target = training[TARGET]
+    _, validation_raw, _, _ = train_test_split(
+        raw_features,
+        target,
+        test_size=0.20,
+        random_state=42,
+        stratify=target,
+    )
+    validation_features = engineer_features(validation_raw)
+    sample = validation_features.sample(
+        n=min(256, len(validation_features)), random_state=42
+    )
+    values = load_shap_explainer().shap_values(imputer.transform(sample[FEATURES]))
+    if isinstance(values, list):
+        values = values[-1]
+    values = np.asarray(values)
+    if values.ndim == 3:
+        values = values[:, :, -1]
+    return pd.Series(np.abs(values).mean(axis=0), index=FEATURES).sort_values()
 
-    /* ================= BUTTONS ================= */
-    .stButton > button,
-    .stFormSubmitButton > button {
-        background:var(--primary) !important;
-        color:#FFFFFF !important;
-        border:1px solid var(--primary) !important;
-        border-radius:9px !important;
-        padding:10px 18px !important;
-        font-weight:600 !important;
-        font-size:13.5px !important;
-        box-shadow:0 1px 2px rgba(37,99,235,.18);
-        transition:background .15s ease, box-shadow .15s ease;
-        min-height:40px;
-    }
-    .stButton > button:hover,
-    .stFormSubmitButton > button:hover {
-        background:var(--primary-hover) !important;
-        border-color:var(--primary-hover) !important;
-        color:#FFFFFF !important;
-        box-shadow:0 4px 12px rgba(37,99,235,.28);
-    }
-    .stButton > button:focus,
-    .stFormSubmitButton > button:focus {
-        color:#FFFFFF !important;
-        box-shadow:0 0 0 3px rgba(37,99,235,.28) !important;
-        outline:none !important;
-    }
-    .stButton > button p,
-    .stFormSubmitButton > button p {
-        color:#FFFFFF !important;
-        font-weight:600 !important;
-        font-size:13.5px !important;
-    }
 
-    /* ================= PAGE PRIMITIVES ================= */
-    .iq-eyebrow {
-        font-size:11px;
-        font-weight:600;
-        color:var(--primary);
-        text-transform:uppercase;
-        letter-spacing:.09em;
-        margin-bottom:8px;
-    }
-    .iq-h1 {
-        font-size:28px;
-        font-weight:600;
-        color:var(--text);
-        margin:0 0 8px 0;
-        letter-spacing:-.02em;
-    }
-    .iq-sub { font-size:14px; color:var(--text-2); margin:0 0 22px 0; line-height:1.55; }
+FEATURE_LABELS = {
+    "RevolvingUtilizationOfUnsecuredLines": "Revolving utilization",
+    "age": "Age",
+    "NumberOfTime30-59DaysPastDueNotWorse": "30–59 days past due",
+    "DebtRatio": "Debt ratio",
+    "MonthlyIncome": "Monthly income",
+    "NumberOfOpenCreditLinesAndLoans": "Open credit lines and loans",
+    "NumberOfTimes90DaysLate": "90+ days past due",
+    "NumberRealEstateLoansOrLines": "Real estate loans or lines",
+    "NumberOfTime60-89DaysPastDueNotWorse": "60–89 days past due",
+    "NumberOfDependents": "Number of dependents",
+    "TotalDelinquencyCount": "Total delinquency count",
+    "DelinquencyCodeAnomaly": "Delinquency code anomaly",
+    "HasPreviousDelinquency": "Previous delinquency",
+}
 
-    .iq-notice {
-        background:#FFFAEB;
-        border:1px solid #FEF0C7;
-        border-left:3px solid var(--amber);
-        border-radius:9px;
-        padding:11px 15px;
-        font-size:13px;
-        color:#7A2E0E;
-        margin:0 0 24px 0;
-        line-height:1.5;
-    }
 
-    /* ================= FORM SECTIONS ================= */
-    .iq-sec-head {
-        font-size:13px;
-        font-weight:600;
-        color:var(--text);
-        text-transform:uppercase;
-        letter-spacing:.06em;
-        margin:0 0 4px 0;
-    }
-    .iq-sec-desc {
-        font-size:12.5px;
-        color:var(--text-2);
-        margin:0 0 18px 0;
-    }
+def style_figure(figure: go.Figure, height: int = 340) -> go.Figure:
+    figure.update_layout(
+        template="plotly_white",
+        height=height,
+        margin=dict(l=12, r=12, t=16, b=12),
+        font=dict(family="Inter, sans-serif", size=12, color="#475467"),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
+    )
+    figure.update_xaxes(showgrid=True, gridcolor="#EAECF0", zeroline=False)
+    figure.update_yaxes(showgrid=True, gridcolor="#EAECF0", zeroline=False)
+    return figure
 
-    /* ================= RESULT CARDS ================= */
-    .iq-prob-card {
-        background:var(--card);
-        border:1px solid var(--border);
-        border-radius:14px;
-        padding:26px 28px;
-        box-shadow:0 1px 2px rgba(16,24,40,.04);
-        height:100%;
-    }
-    .iq-prob-label {
-        font-size:11.5px;
-        font-weight:600;
-        color:var(--text-2);
-        text-transform:uppercase;
-        letter-spacing:.05em;
-        margin-bottom:12px;
-    }
-    .iq-prob-value {
-        font-size:52px;
-        font-weight:700;
-        line-height:1;
-        letter-spacing:-.03em;
-        color:var(--text);
-    }
-    .iq-prob-unit {
-        font-size:24px;
-        color:var(--text-2);
-        font-weight:600;
-        margin-left:2px;
-    }
-    .iq-prob-sub {
-        font-size:13px;
-        color:var(--text-2);
-        margin-top:12px;
-        line-height:1.55;
-    }
-    .iq-bar-track {
-        margin-top:22px;
-        height:8px;
-        background:#F2F4F7;
-        border-radius:5px;
-        overflow:hidden;
-        position:relative;
-    }
-    .iq-bar-fill { height:100%; border-radius:5px; }
-    .iq-bar-scale {
-        display:flex; justify-content:space-between;
-        font-size:10.5px; color:#98A2B3; margin-top:6px;
-    }
 
-    .iq-pill {
-        display:inline-flex; align-items:center; gap:7px;
-        padding:7px 14px; border-radius:999px;
-        font-size:13px; font-weight:600;
-        letter-spacing:.01em;
-    }
-    .iq-pill.low  { background:var(--green-soft); color:var(--green); }
-    .iq-pill.mod  { background:var(--amber-soft); color:var(--amber); }
-    .iq-pill.high { background:var(--red-soft);   color:var(--red);   }
-    .iq-dot { width:7px; height:7px; border-radius:50%; display:inline-block; }
+def show_plot(figure: go.Figure, *, key: str, alt: str) -> None:
+    st.plotly_chart(
+        figure,
+        key=key,
+        width="stretch",
+        theme="streamlit",
+        config={"displayModeBar": False},
+        alt=alt,
+    )
 
-    .iq-expl {
-        border-radius:10px; padding:16px 18px;
-        font-size:13.5px; line-height:1.55;
-        border:1px solid transparent;
-    }
-    .iq-expl.low  { background:var(--green-soft); border-color:#ABEFC6; color:#05603A; }
-    .iq-expl.mod  { background:var(--amber-soft); border-color:#FEDF89; color:#7A2E0E; }
-    .iq-expl.high { background:var(--red-soft);   border-color:#FECDCA; color:#912018; }
-    .iq-expl-title { font-weight:600; margin-bottom:4px; font-size:13.5px; }
 
-    /* ================= SHAP ================= */
-    .iq-shap-card {
-        background:var(--card);
-        border:1px solid var(--border);
-        border-radius:14px;
-        padding:22px 24px;
-        box-shadow:0 1px 2px rgba(16,24,40,.04);
-    }
-    .iq-shap-row {
-        display:grid;
-        grid-template-columns:200px 1fr 92px;
-        align-items:center;
-        gap:14px;
-        padding:9px 0;
-        border-bottom:1px solid #F2F4F7;
-        font-size:13px;
-    }
-    .iq-shap-row:last-child { border-bottom:none; }
-    .iq-shap-feat {
-        color:#344054; font-weight:500; font-size:12.5px;
-        overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
-    }
-    .iq-shap-track {
-        position:relative; height:22px;
-        background:#F9FAFB; border-radius:5px; overflow:hidden;
-    }
-    .iq-shap-mid {
-        position:absolute; top:0; bottom:0; left:50%;
-        width:1px; background:#E4E7EC;
-    }
-    .iq-shap-bar { position:absolute; top:3px; bottom:3px; border-radius:3px; }
-    .iq-shap-val {
-        font-family:'SF Mono','Monaco',monospace;
-        font-size:11.5px; text-align:right; font-weight:500;
-    }
-    .iq-shap-val.pos { color:var(--red); }
-    .iq-shap-val.neg { color:var(--green); }
+def risk_distribution_figure(counts: pd.Series) -> go.Figure:
+    return style_figure(
+        go.Figure(
+            go.Pie(
+                labels=["No serious delinquency", "Serious delinquency"],
+                values=[int(counts.get(0, 0)), int(counts.get(1, 0))],
+                hole=0.68,
+                sort=False,
+                marker=dict(colors=["#315A8A", "#D97706"]),
+                textinfo="percent",
+                textposition="inside",
+                hovertemplate="%{label}<br>%{value:,} records (%{percent})<extra></extra>",
+            )
+        ),
+        height=320,
+    )
 
-    .iq-legend {
-        display:flex; gap:20px; font-size:12px; color:var(--text-2);
-        margin-top:16px; padding-top:14px; border-top:1px solid var(--border);
-    }
-    .iq-legend-item { display:flex; align-items:center; gap:7px; }
-    .iq-legend-swatch { width:10px; height:10px; border-radius:2px; }
 
-    .iq-note {
-        background:#F9FAFB; border:1px solid var(--border);
-        border-radius:9px; padding:13px 15px;
-        font-size:12.5px; color:#475467; line-height:1.6;
-        margin-top:18px;
-    }
+def feature_importance_figure() -> go.Figure:
+    importance = pd.Series(classifier.feature_importances_, index=FEATURES)
+    importance = importance.sort_values(ascending=True)
+    return style_figure(
+        go.Figure(
+            go.Bar(
+                x=importance.values,
+                y=[FEATURE_LABELS.get(name, name) for name in importance.index],
+                orientation="h",
+                marker_color="#2563EB",
+                hovertemplate="%{y}<br>Importance: %{x:.3f}<extra></extra>",
+            )
+        ),
+        height=410,
+    )
 
-    /* ================= REPAYMENT METRICS ================= */
-    .iq-rep-grid {
-        display:grid;
-        grid-template-columns:repeat(4,1fr);
-        gap:14px;
-        margin:6px 0 20px 0;
-    }
-    @media (max-width:900px) { .iq-rep-grid { grid-template-columns:repeat(2,1fr); } }
-    .iq-rep-card {
-        background:var(--card);
-        border:1px solid var(--border);
-        border-radius:12px;
-        padding:16px 18px;
-        box-shadow:0 1px 2px rgba(16,24,40,.04);
-    }
-    .iq-rep-label {
-        font-size:11px; font-weight:600; color:var(--text-2);
-        text-transform:uppercase; letter-spacing:.05em; margin-bottom:8px;
-    }
-    .iq-rep-value { font-size:24px; font-weight:600; color:var(--text); }
 
-    /* ================= DASHBOARD / INFO ================= */
-    .iq-welcome {
-        background:var(--card);
-        border:1px solid var(--border);
-        border-radius:14px;
-        padding:28px 30px;
-        margin-bottom:20px;
-        box-shadow:0 1px 2px rgba(16,24,40,.04);
-        display:flex;
-        justify-content:space-between;
-        align-items:center;
-        gap:24px;
-        flex-wrap:wrap;
-    }
-    .iq-welcome h1 { margin:0 0 8px 0 !important; }
-    .iq-welcome p { margin:0; font-size:14px; color:var(--text-2); max-width:620px; }
+def roc_figure(metrics: dict) -> go.Figure:
+    figure = go.Figure()
+    figure.add_trace(
+        go.Scatter(
+            x=metrics["false_positive_rate"],
+            y=metrics["true_positive_rate"],
+            mode="lines",
+            name=f"Saved model (AUC {metrics['roc_auc']:.3f})",
+            line=dict(color="#2563EB", width=3),
+            hovertemplate="False-positive rate: %{x:.3f}<br>True-positive rate: %{y:.3f}<extra></extra>",
+        )
+    )
+    figure.add_trace(
+        go.Scatter(
+            x=[0, 1],
+            y=[0, 1],
+            mode="lines",
+            name="Chance",
+            line=dict(color="#98A2B3", dash="dash"),
+            hoverinfo="skip",
+        )
+    )
+    figure.update_layout(
+        xaxis_title="False-positive rate",
+        yaxis_title="True-positive rate",
+        xaxis_range=[0, 1],
+        yaxis_range=[0, 1],
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
+    )
+    return style_figure(figure, height=350)
 
-    .iq-grid-3 {
-        display:grid;
-        grid-template-columns:repeat(3,1fr);
-        gap:16px;
-    }
-    @media (max-width:900px) { .iq-grid-3 { grid-template-columns:1fr; } }
-    .iq-card {
-        background:var(--card);
-        border:1px solid var(--border);
-        border-radius:14px;
-        padding:22px 24px;
-        box-shadow:0 1px 2px rgba(16,24,40,.04);
-    }
-    .iq-card-icon {
-        width:36px; height:36px; border-radius:9px;
-        background:var(--blue-soft); color:var(--primary);
-        display:flex; align-items:center; justify-content:center;
-        font-weight:700; font-size:15px; margin-bottom:14px;
-    }
-    .iq-card-title {
-        font-size:14.5px; font-weight:600; color:var(--text);
-        margin-bottom:8px;
-    }
-    .iq-card-text {
-        font-size:13px; color:var(--text-2); line-height:1.6;
-    }
-    .iq-card-tag {
-        display:inline-flex; align-items:center; gap:6px;
-        font-size:11px; font-weight:600; color:var(--green);
-        background:var(--green-soft); padding:4px 9px;
-        border-radius:6px; margin-top:12px;
-    }
-    .iq-card-tag.err { color:var(--red); background:var(--red-soft); }
 
-    .iq-feature-grid {
-        display:grid;
-        grid-template-columns:repeat(3,1fr);
-        gap:16px;
-        margin-top:8px;
-    }
-    @media (max-width:900px) { .iq-feature-grid { grid-template-columns:1fr; } }
+def confusion_figure(matrix: np.ndarray) -> go.Figure:
+    figure = go.Figure(
+        go.Heatmap(
+            z=matrix,
+            x=["Predicted no delinquency", "Predicted delinquency"],
+            y=["Actual no delinquency", "Actual delinquency"],
+            colorscale=[[0, "#EFF4FF"], [1, "#315A8A"]],
+            showscale=False,
+            hovertemplate="%{y}<br>%{x}<br>Records: %{z:,}<extra></extra>",
+        )
+    )
+    for row in range(2):
+        for column in range(2):
+            figure.add_annotation(
+                x=column,
+                y=row,
+                text=f"{matrix[row, column]:,}",
+                showarrow=False,
+                font=dict(
+                    color="#FFFFFF" if matrix[row, column] > matrix.max() * 0.6 else "#172B4D",
+                    size=16,
+                ),
+            )
+    figure.update_xaxes(title="Predicted label", side="bottom")
+    figure.update_yaxes(title="Observed label", autorange="reversed")
+    return style_figure(figure, height=350)
 
-    /* ================= BORROWER PROFILE ================= */
-    .iq-borrow-grid {
-        display:grid;
-        grid-template-columns:repeat(2,minmax(0,1fr));
-        gap:0 36px;
-    }
-    @media (max-width:700px) { .iq-borrow-grid { grid-template-columns:1fr; } }
-    .iq-borrow-row {
-        display:flex; justify-content:space-between; align-items:baseline;
-        padding:10px 0; border-bottom:1px solid #F2F4F7; gap:16px;
-    }
-    .iq-borrow-row:last-child { border-bottom:none; }
-    .iq-borrow-k { font-size:13px; color:var(--text-2); }
-    .iq-borrow-v {
-        font-size:13.5px; color:var(--text); font-weight:600;
-        font-family:'SF Mono','Monaco',monospace; white-space:nowrap;
-    }
-    .iq-borrow-v.missing {
-        color:#98A2B3; font-style:italic; font-weight:500;
-    }
 
-    /* ================= MISC ================= */
-    .iq-kv {
-        display:flex; justify-content:space-between;
-        padding:9px 0; border-bottom:1px solid #F2F4F7;
-        font-size:13px;
-    }
-    .iq-kv:last-child { border-bottom:none; }
-    .iq-kv-k { color:var(--text-2); }
-    .iq-kv-v { color:var(--text); font-weight:600; font-family:'SF Mono','Monaco',monospace; font-size:12.5px; }
+def header(eyebrow: str, title: str, description: str) -> None:
+    st.caption(eyebrow.upper())
+    st.title(title)
+    st.write(description)
 
-    .iq-card ul { margin:6px 0 0 0; padding-left:18px; }
-    .iq-card li { font-size:13px; color:#475467; line-height:1.7; margin-bottom:5px; }
-    .iq-card p  { font-size:13px; color:#475467; line-height:1.65; margin:6px 0; }
 
-    /* Hide chrome */
-    #MainMenu { visibility:hidden; }
-    footer { visibility:hidden; }
-    header[data-testid="stHeader"] { background:transparent; }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
-# =====================================================
-# 5. SIDEBAR
-# =====================================================
 with st.sidebar:
-    st.markdown(
-        """
-        <div class="iq-side-brand">
-          <div class="iq-side-mark">◆</div>
-          <div>
-            <div class="iq-side-name">CreditIQ</div>
-            <div class="iq-side-tag">Intelligent Credit Risk Platform</div>
-          </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
+    st.markdown("### CreditIQ")
+    st.caption("Credit risk analytics")
     page = st.radio(
-        "Navigation",
+        "Workspace",
         ["Dashboard", "Credit Assessment", "Model Insights", "About Project"],
-        label_visibility="collapsed",
         key="nav",
+        label_visibility="collapsed",
     )
+    st.badge("Saved model loaded", icon=":material/check_circle:", color="green")
+    st.caption("Research prototype · not for credit decisions")
 
-    if MODEL_LOADED:
-        st.markdown(
-            '<div class="iq-side-status">'
-            '<span class="iq-status-dot"></span>'
-            '<span>Model Loaded</span>'
-            '</div>',
-            unsafe_allow_html=True,
-        )
-    else:
-        st.markdown(
-            '<div class="iq-side-status">'
-            '<span class="iq-status-dot err"></span>'
-            '<span>Model unavailable</span>'
-            '</div>',
-            unsafe_allow_html=True,
-        )
 
-    st.markdown(
-        '<div class="iq-side-footer">CreditIQ | Machine Learning Prototype<br/>'
-        'Educational use only</div>',
-        unsafe_allow_html=True,
-    )
-
-# =====================================================
-# 6. DASHBOARD
-# =====================================================
 if page == "Dashboard":
-    st.markdown(
-        """
-        <div class="iq-welcome">
-          <div>
-            <div class="iq-eyebrow">Welcome to CreditIQ</div>
-            <h1>Credit risk assessment, made transparent.</h1>
-            <p>Monitor credit risk, assess borrower profiles, and explore how the
-            model arrives at each prediction.</p>
-          </div>
-          <div></div>
-        </div>
-        """,
-        unsafe_allow_html=True,
+    header(
+        "Credit risk intelligence · model monitoring",
+        "Portfolio overview",
+        "A view of the labeled credit-risk dataset and the saved model’s holdout performance.",
+    )
+    training = load_training_data()
+    metrics = evaluate_saved_model()
+    outcomes = training[TARGET].value_counts().reindex([0, 1], fill_value=0)
+    delinquency_rate = float(outcomes.loc[1] / outcomes.sum())
+
+    metric_columns = st.columns(4)
+    metric_columns[0].metric(
+        "Training records", f"{len(training):,}", help="Rows in Data/cs-training.csv."
+    )
+    metric_columns[1].metric(
+        "Default rate",
+        f"{delinquency_rate:.2%}",
+        help="Share of labeled records with SeriousDlqin2yrs = 1.",
+    )
+    metric_columns[2].metric(
+        "Holdout ROC-AUC",
+        f"{metrics['roc_auc']:.3f}",
+        help="Saved model evaluated on the original stratified 20% holdout split.",
+    )
+    metric_columns[3].metric(
+        "Holdout F1",
+        f"{metrics['f1']:.3f}",
+        help=f"At the saved model threshold of {threshold:g}.",
+    )
+    st.caption(
+        f"Evaluation uses {metrics['records']:,} labeled holdout records; "
+        "the saved model is evaluated as-is and is not retrained."
     )
 
-    cta1, cta2 = st.columns([1, 2])
-    with cta1:
-        st.button("+  New Credit Assessment", use_container_width=True,
-                  on_click=goto, args=("Credit Assessment",))
+    left, right = st.columns([0.9, 1.1])
+    with left:
+        with st.container(border=True):
+            st.subheader("Observed outcomes")
+            st.caption("Training labels, not model-generated risk bands.")
+            show_plot(
+                risk_distribution_figure(outcomes),
+                key="dashboard-outcomes",
+                alt="Training labels show the share of records with and without serious delinquency.",
+            )
+    with right:
+        with st.container(border=True):
+            st.subheader("Delinquency by age")
+            st.caption("Observed serious-delinquency rate across age ranges.")
+            age_bands = pd.cut(
+                training["age"],
+                bins=[0, 24, 34, 44, 54, 64, np.inf],
+                labels=["0–24", "25–34", "35–44", "45–54", "55–64", "65+"],
+                include_lowest=True,
+            )
+            rate_by_age = (
+                training.assign(age_band=age_bands)
+                .groupby("age_band", observed=False)[TARGET]
+                .mean()
+                .dropna()
+                .rename("Observed rate")
+                .reset_index()
+            )
+            age_figure = go.Figure(
+                go.Bar(
+                    x=rate_by_age["age_band"].astype(str),
+                    y=rate_by_age["Observed rate"],
+                    marker_color="#2563EB",
+                    hovertemplate="%{x}<br>Observed rate: %{y:.2%}<extra></extra>",
+                )
+            )
+            age_figure.update_layout(yaxis_title="Observed delinquency rate")
+            age_figure.update_yaxes(tickformat=".0%")
+            show_plot(
+                style_figure(age_figure, height=320),
+                key="dashboard-age-risk",
+                alt="Observed serious-delinquency rates across borrower age bands.",
+            )
 
-    st.markdown("<div style='height:6px'></div>", unsafe_allow_html=True)
-
-    if MODEL_LOADED:
-        model_status_html = (
-            '<div class="iq-card-tag">● Model Loaded</div>'
+    with st.container(border=True):
+        st.subheader("Model snapshot")
+        snapshot_col, action_col = st.columns([3, 1], vertical_alignment="center")
+        snapshot_col.write(
+            "The saved artifact is the engineered-feature XGBoost pipeline. "
+            "Assessment scores use the threshold stored with that artifact."
         )
-        model_status_text = "Pipeline and classifier are loaded and ready."
-    else:
-        model_status_html = (
-            '<div class="iq-card-tag err">● Model unavailable</div>'
+        action_col.button(
+            "Assess borrower",
+            width="stretch",
+            on_click=lambda: st.session_state.update({"nav": "Credit Assessment"}),
         )
-        model_status_text = f"Load error: {MODEL_ERROR}" if MODEL_ERROR else "Model could not be loaded."
 
-    st.markdown(
-        f"""
-        <div class="iq-grid-3">
-          <div class="iq-card">
-            <div class="iq-card-icon">◈</div>
-            <div class="iq-card-title">Model Status</div>
-            <div class="iq-card-text">{model_status_text}</div>
-            {model_status_html}
-          </div>
-          <div class="iq-card">
-            <div class="iq-card-icon">◎</div>
-            <div class="iq-card-title">Assessment Tool</div>
-            <div class="iq-card-text">Submit a borrower's financial profile and
-            repayment history to generate an estimated serious delinquency
-            probability within two years.</div>
-          </div>
-          <div class="iq-card">
-            <div class="iq-card-icon">◐</div>
-            <div class="iq-card-title">Risk Analysis</div>
-            <div class="iq-card-text">Every prediction is paired with SHAP feature
-            attributions that explain which inputs pushed the score up or down.</div>
-          </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
 
-    st.markdown("<div style='height:30px'></div>", unsafe_allow_html=True)
-    st.markdown(
-        '<div class="iq-eyebrow">Capabilities</div>'
-        '<div class="iq-h1" style="font-size:22px;">Credit Risk Intelligence</div>'
-        '<p class="iq-sub">Three capabilities working together.</p>',
-        unsafe_allow_html=True,
-    )
-
-    st.markdown(
-        """
-        <div class="iq-feature-grid">
-          <div class="iq-card">
-            <div class="iq-card-icon">◇</div>
-            <div class="iq-card-title">Borrower Risk Assessment</div>
-            <div class="iq-card-text">Structured input form covering credit
-            behaviour, repayment history, and financial obligations.</div>
-          </div>
-          <div class="iq-card">
-            <div class="iq-card-icon">◈</div>
-            <div class="iq-card-title">Predictive Analytics</div>
-            <div class="iq-card-text">A gradient-boosted classifier estimates
-            the probability of serious delinquency within two years.</div>
-          </div>
-          <div class="iq-card">
-            <div class="iq-card-icon">◎</div>
-            <div class="iq-card-title">Model Explainability</div>
-            <div class="iq-card-text">Per-borrower SHAP values reveal which
-            features contributed to each individual prediction.</div>
-          </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-# =====================================================
-# 7. CREDIT ASSESSMENT
-# =====================================================
 elif page == "Credit Assessment":
-    st.markdown('<div class="iq-eyebrow">Borrower Analysis</div>', unsafe_allow_html=True)
-    st.markdown('<div class="iq-h1">Credit Assessment</div>', unsafe_allow_html=True)
-    st.markdown(
-        '<p class="iq-sub">Evaluate a borrower\'s likelihood of serious delinquency '
-        'over the next two years.</p>',
-        unsafe_allow_html=True,
+    header(
+        "Borrower analysis",
+        "Credit assessment",
+        "Estimate a borrower’s serious-delinquency score over the next two years.",
     )
-    st.markdown(
-        '<div class="iq-notice">Educational ML prototype — not intended for lending, '
-        'credit approval, or financial decisions.</div>',
-        unsafe_allow_html=True,
+    st.warning(
+        "Educational prototype only. This score is not a lending, credit-approval, "
+        "or financial decision.",
+        icon=":material/warning:",
     )
 
-    with st.form("credit_form"):
-
-        # ------- Section A: Borrower Profile -------
+    with st.form("credit_assessment"):
         with st.container(border=True):
-            st.markdown(
-                '<div class="iq-sec-head">Section A — Borrower Profile</div>'
-                '<div class="iq-sec-desc">Basic demographic and income information.</div>',
-                unsafe_allow_html=True,
+            st.subheader("Borrower profile")
+            st.caption("Demographic and income information.")
+            age_col, income_col, dependent_col = st.columns(3)
+            age = age_col.number_input("Age", min_value=18, max_value=100, value=30)
+            monthly_income = income_col.number_input(
+                "Monthly income",
+                min_value=0.0,
+                max_value=10_000_000.0,
+                value=5_000.0,
+                help="Enter the reported monthly income, or mark it unavailable below.",
             )
-            col1, col2, col3 = st.columns(3)
-            with col1:
-                age = st.number_input("Age", min_value=18, max_value=100, value=30)
-            with col2:
-                monthly_income = st.number_input(
-                    "Monthly income",
-                    min_value=0.0, max_value=10000000.0, value=5000.0,
-                )
-            with col3:
-                dependents = st.number_input(
-                    "Number of dependents", min_value=0, value=0,
-                )
+            dependents = dependent_col.number_input(
+                "Number of dependents", min_value=0, value=0
+            )
 
-        st.write("")
-
-        # ------- Section B: Credit Behaviour -------
         with st.container(border=True):
-            st.markdown(
-                '<div class="iq-sec-head">Section B — Credit Behaviour</div>'
-                '<div class="iq-sec-desc">Revolving credit and past-due history.</div>',
-                unsafe_allow_html=True,
+            st.subheader("Credit behavior")
+            st.caption("Revolving utilization and repayment history.")
+            utilization_col, late_30_col = st.columns(2)
+            revolving_utilization = utilization_col.number_input(
+                "Revolving utilization",
+                min_value=0.0,
+                max_value=100_000.0,
+                value=0.0,
+                help="Ratio of revolving credit used to available credit; values may exceed 1.",
             )
-            col1, col2 = st.columns(2)
-            with col1:
-                revolving_utilization = st.number_input(
-                    "Revolving utilization of unsecured lines",
-                    min_value=0.0, max_value=100000.0, value=0.0,
-                    help="Ratio of revolving credit used to available credit. Values can exceed 1.",
-                )
-            with col2:
-                late_30_59 = st.number_input("Times 30–59 days past due", min_value=0, value=0)
+            late_30_59 = late_30_col.number_input(
+                "Times 30–59 days past due", min_value=0, value=0
+            )
+            late_60_col, late_90_col = st.columns(2)
+            late_60_89 = late_60_col.number_input(
+                "Times 60–89 days past due", min_value=0, value=0
+            )
+            late_90 = late_90_col.number_input(
+                "Times 90+ days past due", min_value=0, value=0
+            )
 
-            st.write("")
-            col1, col2 = st.columns(2)
-            with col1:
-                late_60_89 = st.number_input("Times 60–89 days past due", min_value=0, value=0)
-            with col2:
-                late_90 = st.number_input("Times 90+ days past due", min_value=0, value=0)
-
-        st.write("")
-
-        # ------- Section C: Financial Obligations -------
         with st.container(border=True):
-            st.markdown(
-                '<div class="iq-sec-head">Section C — Financial Obligations</div>'
-                '<div class="iq-sec-desc">Debt and credit line information.</div>',
-                unsafe_allow_html=True,
+            st.subheader("Financial obligations")
+            st.caption("Debt burden and current credit lines.")
+            debt_col, open_lines_col, real_estate_col = st.columns(3)
+            debt_ratio = debt_col.number_input(
+                "Debt ratio", min_value=0.0, max_value=1_000_000.0, value=0.0
             )
-            col1, col2, col3 = st.columns(3)
-            with col1:
-                debt_ratio = st.number_input(
-                    "Debt ratio", min_value=0.0, max_value=1000000.0, value=0.0,
-                )
-            with col2:
-                open_credit_lines = st.number_input(
-                    "Open credit lines and loans", min_value=0, value=5,
-                )
-            with col3:
-                real_estate_loans = st.number_input(
-                    "Real estate loans or lines", min_value=0, value=0,
-                )
+            open_credit_lines = open_lines_col.number_input(
+                "Open credit lines and loans", min_value=0, value=5
+            )
+            real_estate_loans = real_estate_col.number_input(
+                "Real estate loans or lines", min_value=0, value=0
+            )
 
-        st.write("")
-
-        # ------- Missing values -------
         with st.container(border=True):
-            st.markdown(
-                '<div class="iq-sec-head">Missing Information</div>'
-                '<div class="iq-sec-desc">Flag inputs the borrower has not provided. '
-                'Flagged fields are sent to the model as NaN and imputed by the '
-                'pipeline. The checkbox does not add a separate missingness indicator '
-                'to the model input.</div>',
-                unsafe_allow_html=True,
+            st.subheader("Unavailable information")
+            st.caption(
+                "Selected values are passed as missing and handled by the saved "
+                "pipeline’s median imputer."
             )
-            col1, col2 = st.columns(2)
-            with col1:
-                income_missing = st.checkbox(
-                    "Monthly income is unavailable",
-                    help="Income is passed as NaN to the pipeline where it is imputed.",
-                )
-            with col2:
-                dependents_missing = st.checkbox(
-                    "Number of dependents is unavailable",
-                    help="Dependents are passed as NaN to the pipeline where they are imputed.",
-                )
+            missing_income_col, missing_dependents_col = st.columns(2)
+            income_missing = missing_income_col.checkbox(
+                "Monthly income is unavailable"
+            )
+            dependents_missing = missing_dependents_col.checkbox(
+                "Number of dependents is unavailable"
+            )
 
-        st.write("")
-        submitted = st.form_submit_button("Run Credit Assessment", use_container_width=True)
+        submitted = st.form_submit_button(
+            "Run assessment", type="primary", width="stretch"
+        )
 
-    # -------------------------------------------------
-    # PREDICTION PIPELINE  (unchanged)
-    # -------------------------------------------------
     if submitted:
-        # Missing-value handling (unchanged)
-        monthly_income_value = np.nan if income_missing else monthly_income
-        dependents_value = np.nan if dependents_missing else dependents
+        input_values = {
+            "RevolvingUtilizationOfUnsecuredLines": revolving_utilization,
+            "age": age,
+            "NumberOfTime30-59DaysPastDueNotWorse": late_30_59,
+            "DebtRatio": debt_ratio,
+            "MonthlyIncome": np.nan if income_missing else monthly_income,
+            "NumberOfOpenCreditLinesAndLoans": open_credit_lines,
+            "NumberOfTimes90DaysLate": late_90,
+            "NumberRealEstateLoansOrLines": real_estate_loans,
+            "NumberOfTime60-89DaysPastDueNotWorse": late_60_89,
+            "NumberOfDependents": np.nan if dependents_missing else dependents,
+        }
+        input_features = borrower_features(input_values)
+        score = float(model.predict_proba(input_features)[:, 1][0])
+        at_or_above_threshold = score >= threshold
+        attributions = pd.Series(
+            shap_attributions(input_features), index=FEATURES
+        ).sort_values(key=np.abs, ascending=True)
 
-        # Engineered features (unchanged)
-        total_delinquency = late_30_
+        st.space("medium")
+        score_col, explanation_col = st.columns([0.8, 1.2])
+        with score_col:
+            with st.container(border=True):
+                st.subheader("Assessment result")
+                st.metric(
+                    "Model score",
+                    f"{score:.1%}",
+                    help=(
+                        "The saved classifier’s positive-class output. It is an "
+                        "estimated score, not a guarantee of calibrated probability."
+                    ),
+                )
+                st.progress(
+                    score,
+                    text=f"Saved classification threshold: {threshold:.2f}",
+                )
+                if at_or_above_threshold:
+                    st.error("At or above the saved model threshold")
+                else:
+                    st.success("Below the saved model threshold")
+                st.caption(
+                    "The stored threshold is a classification cutoff, not a "
+                    "recommended lending policy."
+                )
+        with explanation_col:
+            with st.container(border=True):
+                st.subheader("Score explanation")
+                st.caption(
+                    "SHAP contributions on the model-output scale; positive values "
+                    "raise the score and negative values lower it."
+                )
+                top_attributions = attributions.tail(10)
+                shap_figure = go.Figure(
+                    go.Bar(
+                        x=top_attributions.values,
+                        y=[
+                            FEATURE_LABELS.get(name, name)
+                            for name in top_attributions.index
+                        ],
+                        orientation="h",
+                        marker_color=[
+                            "#DC2626" if value > 0 else "#2563EB"
+                            for value in top_attributions.values
+                        ],
+                        hovertemplate="%{y}<br>SHAP contribution: %{x:.4f}<extra></extra>",
+                    )
+                )
+                shap_figure.update_layout(
+                    xaxis_title="SHAP contribution",
+                    yaxis_title=None,
+                )
+                show_plot(
+                    style_figure(shap_figure, height=390),
+                    key="assessment-shap",
+                    alt="The strongest borrower-specific SHAP contributions, showing which features raise or lower the model score.",
+                )
+
+
+elif page == "Model Insights":
+    header(
+        "Model monitoring",
+        "Model insights",
+        "Evaluation of the saved classifier on the notebook’s stratified validation split.",
+    )
+    metrics = evaluate_saved_model()
+    st.caption(
+        f"{metrics['records']:,} validation records · saved threshold {threshold:g} · "
+        "no retraining performed"
+    )
+    metric_columns = st.columns(4)
+    metric_columns[0].metric("ROC-AUC", f"{metrics['roc_auc']:.3f}")
+    metric_columns[1].metric("Precision", f"{metrics['precision']:.3f}")
+    metric_columns[2].metric("Recall", f"{metrics['recall']:.3f}")
+    metric_columns[3].metric("F1-score", f"{metrics['f1']:.3f}")
+    st.caption(
+        f"Average precision: {metrics['average_precision']:.3f} · "
+        f"accuracy: {metrics['accuracy']:.3f}. Precision, recall, F1, and "
+        "accuracy use the artifact’s stored threshold."
+    )
+
+    roc_col, matrix_col = st.columns(2)
+    with roc_col:
+        with st.container(border=True):
+            st.subheader("Discrimination")
+            st.caption("The ROC curve is evaluated across classification thresholds.")
+            show_plot(
+                roc_figure(metrics),
+                key="insights-roc",
+                alt=f"Holdout ROC curve for the saved model with ROC-AUC {metrics['roc_auc']:.3f}.",
+            )
+    with matrix_col:
+        with st.container(border=True):
+            st.subheader("Confusion matrix")
+            st.caption(f"Observed versus predicted labels at threshold {threshold:g}.")
+            show_plot(
+                confusion_figure(metrics["confusion_matrix"]),
+                key="insights-confusion",
+                alt="Holdout confusion matrix showing observed and predicted delinquency counts.",
+            )
+
+    importance_col, shap_col = st.columns(2)
+    with importance_col:
+        with st.container(border=True):
+            st.subheader("Feature importance")
+            st.caption("Split-based importance from the saved XGBoost classifier.")
+            show_plot(
+                feature_importance_figure(),
+                key="insights-feature-importance",
+                alt="Saved classifier feature importances, ranked from least to most influential.",
+            )
+    with shap_col:
+        with st.container(border=True):
+            st.subheader("Global SHAP summary")
+            st.caption(
+                "Mean absolute contribution over a deterministic sample of up to "
+                "256 holdout records."
+            )
+            global_importance = global_shap_importance()
+            shap_global_figure = go.Figure(
+                go.Bar(
+                    x=global_importance.values,
+                    y=[
+                        FEATURE_LABELS.get(name, name)
+                        for name in global_importance.index
+                    ],
+                    orientation="h",
+                    marker_color="#2A7F87",
+                    hovertemplate="%{y}<br>Mean |SHAP|: %{x:.4f}<extra></extra>",
+                )
+            )
+            shap_global_figure.update_layout(
+                xaxis_title="Mean absolute SHAP value",
+                yaxis_title=None,
+            )
+            show_plot(
+                style_figure(shap_global_figure, height=410),
+                key="insights-global-shap",
+                alt="Mean absolute SHAP contributions across a sample of holdout borrowers, ranked by feature.",
+            )
+
+
+else:
+    header(
+        "Project documentation",
+        "About CreditIQ",
+        "A transparent walkthrough of the data, saved model, and intended use.",
+    )
+    st.warning(
+        "This is an educational research prototype. It is not validated for "
+        "underwriting, credit eligibility, or other consequential decisions.",
+        icon=":material/info:",
+    )
+
+    overview_col, dataset_col = st.columns(2)
+    with overview_col:
+        with st.container(border=True):
+            st.subheader("Project overview")
+            st.write(
+                "CreditIQ estimates the historical target `SeriousDlqin2yrs`: "
+                "whether a borrower experienced serious delinquency within two "
+                "years. The app loads the existing serialized pipeline and never "
+                "fits or replaces the model."
+            )
+    with dataset_col:
+        with st.container(border=True):
+            st.subheader("Dataset")
+            st.write(
+                "The labeled training file contains 150,000 records and ten raw "
+                "borrower features, plus an identifier and target. Monthly income "
+                "and number of dependents contain missing values. The supplied "
+                "test file has no target labels, so it is not used to report "
+                "evaluation metrics."
+            )
+
+    methodology_col, engineering_col = st.columns(2)
+    with methodology_col:
+        with st.container(border=True):
+            st.subheader("Methodology and model selection")
+            st.write(
+                "The saved artifact is an XGBoost binary classifier wrapped in a "
+                "median-imputation pipeline. The project notebook compares the "
+                "original feature set with an engineered variant and saves the "
+                "engineered model. Evaluation uses the original stratified "
+                "80/20 split (random state 42); the app reports predictions from "
+                "that saved model without retraining."
+            )
+            st.write(
+                f"The decision cutoff is read from the artifact ({threshold:g}); "
+                "it is not tuned or changed by the interface."
+            )
+    with engineering_col:
+        with st.container(border=True):
+            st.subheader("Feature engineering")
+            st.write(
+                "Three features are derived in the same order and form used by "
+                "the saved artifact: total delinquency count, a flag for source "
+                "codes 96/98, and a flag for any prior delinquency. Codes 96/98 "
+                "are treated as missing in the three delinquency-count fields; "
+                "the original pipeline imputes missing feature values with "
+                "training medians."
+            )
+
+    with st.container(border=True):
+        st.subheader("Limitations")
+        st.markdown(
+            """
+            - The data is historical and may not represent current applicants or lending conditions.
+            - The holdout results are internal validation results, not independent external validation.
+            - The score is not presented as calibrated; SHAP explains model contributions, not causation.
+            - Fairness, drift, and operational monitoring have not been established by this prototype.
+            - Do not use the output as the sole basis for a credit, lending, or financial decision.
+            """
+        )
